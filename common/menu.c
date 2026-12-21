@@ -58,8 +58,10 @@ int current_keyboard_layout = KEYBOARD_LAYOUT_UNKNOWN;
 
 static int menu_anchor_h = MENU_PLACEMENT_CENTER;
 static int menu_anchor_v = MENU_PLACEMENT_CENTER;
+static int menu_align = MENU_PLACEMENT_START;
 static int64_t menu_offset_x = 0;
 static int64_t menu_offset_y = 0;
+static size_t menu_block_width = 0;
 
 static int64_t parse_signed_dec(const char *str) {
     bool neg = false;
@@ -1702,8 +1704,36 @@ static void find_entry_by_bli_id_or_path(const char *str,
 }
 #endif
 
-static void print_tree_branch(const struct menu_entry *entry, size_t level) {
+// Prints the tree decorations and the entry marker. Mirrored emits them after
+// the name, with the corners and the arrow flipped, so that a right-aligned
+// tree branches outwards to the right.
+static void print_tree_branch(const struct menu_entry *entry, size_t level, bool mirrored) {
     const struct menu_entry *ancestor;
+
+    if (mirrored) {
+        if (entry->sub != NULL) {
+            print(entry->expanded ? "[-]" : "[+]");
+        } else if (level != 0) {
+            print(SERIAL_CONSOLE ? "<--" : "◄──");
+        } else {
+            print("   ");
+        }
+
+        if (level != 0) {
+            print(entry->next != NULL ? (SERIAL_CONSOLE ? "| " : "┤ ")
+                                      : (SERIAL_CONSOLE ? "' " : "┘ "));
+
+            for (size_t i = 1; i < level; i++) {
+                ancestor = entry;
+                for (size_t j = 0; j < i; j++) {
+                    ancestor = ancestor->parent;
+                }
+                print(ancestor->next != NULL ? (SERIAL_CONSOLE ? "| " : "│ ") : "  ");
+            }
+        }
+
+        return;
+    }
 
     if (level != 0) {
         for (size_t i = level - 1; i > 0; i--) {
@@ -1730,7 +1760,7 @@ static void print_tree_branch(const struct menu_entry *entry, size_t level) {
 // Reserve room for the longest tab expansion when placing the block.
 // A row that fits at the left edge must never get the overflow margin.
 static size_t tree_row_width(const char *name, size_t branch) {
-    size_t col = branch + 1;
+    size_t col = menu_align == MENU_PLACEMENT_END ? 1 : branch + 1;
     size_t width = branch + 2 + display_width(name, col);
     if (width >= terms[0]->cols || strchr(name, '\t') == NULL) {
         return width;
@@ -1783,16 +1813,35 @@ static size_t print_tree(size_t offset, size_t window, const char *shift, size_t
                 depth = (room - 5) / 2;
                 cur_len = 2 * depth + 3;
             }
-            size_t name_col = prefix + cur_len + 1;
+            bool mirrored = menu_align == MENU_PLACEMENT_END;
+            size_t name_col = prefix + 1 + (mirrored ? 0 : cur_len);
             size_t width = display_width(current_entry->name, name_col);
+            size_t pad = 0;
+            size_t block = menu_block_width < room ? menu_block_width : room;
+            size_t line_len = cur_len + 2 + width;
+            if (menu_align != MENU_PLACEMENT_START && block > line_len) {
+                pad = block - line_len;
+                if (menu_align == MENU_PLACEMENT_CENTER) {
+                    pad /= 2;
+                }
+            }
+
             print("%s", shift);
-            print_tree_branch(current_entry, depth);
+            for (size_t i = 0; i < pad; i++) {
+                print(" ");
+            }
+            if (!mirrored) {
+                print_tree_branch(current_entry, depth, false);
+            }
             if (base_index + max_entries == selected_entry) {
                 print("\e[7m");
             }
             print(" ");
-            print_fitted(current_entry->name, name_col, width, room - cur_len - 2);
+            print_fitted(current_entry->name, name_col, width, room - pad - cur_len - 2);
             print(" \e[27m");
+            if (mirrored) {
+                print_tree_branch(current_entry, depth, true);
+            }
 
             // The firmware's console advances the cursor as it writes, so a
             // row that ends in the last column has already moved to the next
@@ -2236,6 +2285,17 @@ noreturn void _menu(bool first_run) {
         menu_offset_y = parse_signed_dec(offset_y_str);
     }
 
+    char *align_str = config_get_value(NULL, 0, "INTERFACE_ALIGN");
+    if (align_str != NULL) {
+        if (strcasecmp(align_str, "left") == 0) {
+            menu_align = MENU_PLACEMENT_START;
+        } else if (strcasecmp(align_str, "center") == 0) {
+            menu_align = MENU_PLACEMENT_CENTER;
+        } else if (strcasecmp(align_str, "right") == 0) {
+            menu_align = MENU_PLACEMENT_END;
+        }
+    }
+
     uint32_t help_rgb = 0x00aa00;
     char *interface_help_colour_str = config_get_value(NULL, 0, "INTERFACE_HELP_COLOUR");
     if (interface_help_colour_str == NULL) {
@@ -2552,8 +2612,10 @@ refresh:
                              &selected_menu_entry, &max_tree_len, &max_tree_height);
 
     if (max_entries != 0) {
+        menu_block_width = max_tree_len;
         // Keep a one-cell margin only when the tree needs clipping.
-        size_t tree_prefix_len = anchored_text_x(max_tree_len, 3);
+        size_t leading = menu_align == MENU_PLACEMENT_START ? 3 : 0;
+        size_t tree_prefix_len = anchored_text_x(max_tree_len, leading);
 
         if (max_tree_len > terms[0]->cols && terms[0]->cols > 1) {
             tree_prefix_len = 1;
